@@ -23,3 +23,5 @@ jobs:
         run: node tests/concurrency-cross-process.mjs
       - name: Melhorias da branch (auth, auditoria, idempotência, segurança)
         run: node tests/extras-branch.mjs
+      - name: Migração v1 -> v2
+        run: node tests/migration-v1-v2.mjs

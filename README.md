@@ -171,10 +171,15 @@ Esta branch parte da `main` intacta e **adiciona** melhorias recomendadas. `main
 | **CI no GitHub Actions** | `.github/workflows/ci.yml` | Roda survival (4 rodadas) + cross-process + extras em cada push/PR. "Funciona" vira verificável. |
 | **Reprodutibilidade** | `.gitattributes`, `.nvmrc`, `.gitignore` | `eol=lf`, Node 24 fixado, sem `.db`/`node_modules`. |
 | **Regra de conflito explícita** | comentário + código | `situacao <> 'CANCELADA'` + sobreposição `[inicio,fim)`; contíguos ok; só `CANCELADA` libera. |
+| **Migração v1→v2 automática** | `migrateLegacySchema()` + `tests/migration-v1-v2.mjs` | `openDatabase` detecta schema antigo e migra (rebuild de `reservas`, `ADD COLUMN`, eventos), idempotente, sem perder dados; `foreign_key_check` limpo. |
+| **Rate limiting opcional** | `src/server.js` | token bucket por IP em rotas de escrita; `WORKHUB_RATE_LIMIT_PER_MINUTE` (0=off); `429` + `Retry-After`. |
+| **Graceful shutdown** | `src/server.js` | `SIGTERM`/`SIGINT` drenam conexões e fecham o banco. |
+| **Readiness + liveness** | `/ready`, `/saude` | `/ready` faz `SELECT 1` no banco; `/saude` liveness. |
+| **Correlação + logging estruturado** | `src/server.js` | `X-Request-Id` (eco/gerado, incluído nos erros); `WORKHUB_LOG=1` loga JSON por request. |
 
 ### Schema v2 (atenção)
 
-Idempotência mudou de `UNIQUE(chaveIdempotencia)` global para `UNIQUE(clienteId, chaveIdempotencia)`, e há tabela `reserva_eventos`. Bancos SQLite criados pela `main` (v1) **não são migrados automaticamente** — recrie o arquivo ou migre. Bancos novos/testes não são afetados.
+Idempotência mudou de `UNIQUE(chaveIdempotencia)` global para `UNIQUE(clienteId, chaveIdempotencia)`, e há tabela `reserva_eventos`. **Migração v1→v2 agora é automática e idempotente** ao abrir o banco (`migrateLegacySchema`); ver `tests/migration-v1-v2.mjs`. Recomendado backup antes.
 
 ### Rodar os testes desta branch
 
@@ -182,6 +187,7 @@ Idempotência mudou de `UNIQUE(chaveIdempotencia)` global para `UNIQUE(clienteId
 node tests/survival.mjs                  # 4 rodadas, 384/384
 node tests/concurrency-cross-process.mjs # 2 processos, 1 banco
 node tests/extras-branch.mjs             # auth, auditoria, idempotência, segurança, OpenAPI
+node tests/migration-v1-v2.mjs           # migração v1 -> v2
 ```
 
 ### Autenticação (opt-in)
