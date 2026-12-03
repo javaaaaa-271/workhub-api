@@ -1,14 +1,18 @@
 // Camada de dados sobre o SQLite nativo do Node (node:sqlite). Sem dependências externas.
 //
-// Consistência / concorrência:
-//  - `journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout`;
-//  - operações que verificam e gravam rodam dentro de uma transação `BEGIN IMMEDIATE`,
-//    que adquire o lock de escrita ANTES da verificação de conflito; como o Node executa
-//    o código síncrono de forma serializada e o SQLite só permite um escritor por vez,
-//    duas reservas incompatíveis nunca são confirmadas ao mesmo tempo;
-//  - idempotência via coluna UNIQUE `chaveIdempotencia`, verificada dentro da mesma transação.
+// Schema v2 (branch melhorias-recomendadas):
+//  - idempotência ESCOPADA POR CLIENTE: UNIQUE(clienteId, chaveIdempotencia) + `payloadHash`
+//    (repetição com a mesma chave mas payload diferente -> 422; bancos v1 precisam recriar);
+//  - AUDITORIA: tabela `reserva_eventos` (CRIADA/CANCELADA/REALIZADA, ator opcional, snapshot);
+//  - `clientes.token` (opcional) para autenticação por cliente; NUNCA retornado em leituras;
+//  - retry com backoff em SQLITE_BUSY além do `busy_timeout`.
+//
+// Consistência / concorrência (inalterada e reforçada):
+//  - `journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout`, `BEGIN IMMEDIATE`;
+//  - check+insert na MESMA transação após obter o lock de escrita; SQLite = um escritor por vez.
 
 import { DatabaseSync } from 'node:sqlite';
+import { createHash, randomBytes } from 'node:crypto';
 import { ApiError } from './http.js';
 
 const SCHEMA = `
@@ -35,6 +39,7 @@ CREATE TABLE IF NOT EXISTS clientes (
   email     TEXT UNIQUE,
   telefone  TEXT,
   documento TEXT,
+  token     TEXT UNIQUE,                       -- auth opcional; nunca exposto em leituras
   criadoEm  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
@@ -42,28 +47,49 @@ CREATE TABLE IF NOT EXISTS reservas (
   id        INTEGER PRIMARY KEY AUTOINCREMENT,
   clienteId INTEGER NOT NULL REFERENCES clientes(id) ON DELETE RESTRICT,
   salaId    INTEGER NOT NULL REFERENCES salas(id) ON DELETE RESTRICT,
-  inicio    TEXT NOT NULL,                 -- ISO 8601 UTC, ex.: 2026-12-03T09:00:00.000Z
-  fim       TEXT NOT NULL,                 -- ISO 8601 UTC; sempre > inicio
+  inicio    TEXT NOT NULL,
+  fim       TEXT NOT NULL,
   participantes INTEGER NOT NULL CHECK (participantes > 0),
   situacao  TEXT NOT NULL DEFAULT 'AGENDADA' CHECK (situacao IN ('AGENDADA','REALIZADA','CANCELADA')),
-  chaveIdempotencia TEXT UNIQUE,
+  chaveIdempotencia TEXT,
+  payloadHash TEXT,
   criadoEm  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   atualizadoEm TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  CHECK (fim > inicio)
+  CHECK (fim > inicio),
+  UNIQUE (clienteId, chaveIdempotencia)        -- idempotência por cliente
+);
+
+CREATE TABLE IF NOT EXISTS reserva_eventos (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  reservaId INTEGER NOT NULL REFERENCES reservas(id) ON DELETE CASCADE,
+  tipo      TEXT NOT NULL CHECK (tipo IN ('CRIADA','CANCELADA','REALIZADA')),
+  ator      TEXT,
+  dados     TEXT,
+  criadoEm  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_reservas_sala_periodo ON reservas(salaId, inicio, fim);
 CREATE INDEX IF NOT EXISTS idx_reservas_cliente ON reservas(clienteId, inicio);
 CREATE INDEX IF NOT EXISTS idx_reservas_situacao ON reservas(situacao);
+CREATE INDEX IF NOT EXISTS idx_eventos_reserva ON reserva_eventos(reservaId, criadoEm);
 `;
 
 export function openDatabase(path = ':memory:') {
   const db = new DatabaseSync(path);
-  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('PRAGMA busy_timeout = 5000');   // antes de tudo: espera lock em vez de falhar
+  try { db.exec('PRAGMA journal_mode = WAL'); } catch { /* ex.: DB novo sendo criado por outro processo */ }
   db.exec('PRAGMA foreign_keys = ON');
-  db.exec('PRAGMA busy_timeout = 5000');
   db.exec('PRAGMA synchronous = NORMAL');
-  db.exec(SCHEMA);
+  // schema idempotente; retry se outro processo estiver criando ao mesmo tempo
+  let tries = 0;
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    try { db.exec(SCHEMA); break; }
+    catch (e) {
+      if (isBusy(e) && tries < 8) { tries++; sleepSync(15 * tries); continue; }
+      throw e;
+    }
+  }
   return db;
 }
 
@@ -71,9 +97,18 @@ export function openDatabase(path = ':memory:') {
 
 function toId(v) { return Number(v); }
 
+function isBusy(e) {
+  return !!e && typeof e.message === 'string' && e.message.includes('SQLITE_BUSY');
+}
+
+// Espera síncrona (código síncrono no event loop) — só para retry de SQLITE_BUSY.
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* noop */ }
+}
+
 const RESERVA_SELECT = `
   SELECT r.id, r.clienteId, r.salaId, r.inicio, r.fim, r.participantes, r.situacao,
-         r.chaveIdempotencia, r.criadoEm, r.atualizadoEm,
+         r.chaveIdempotencia, r.payloadHash, r.criadoEm, r.atualizadoEm,
          c.nome AS clienteNome,
          s.nome AS salaNome,
          s.unidadeId AS unidadeId,
@@ -109,19 +144,45 @@ function mapReserva(row) {
   };
 }
 
-function transaction(db, fn) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (e) {
-    try { db.exec('ROLLBACK'); } catch { /* já revertido */ }
-    if (e && typeof e.message === 'string' && e.message.includes('SQLITE_BUSY')) {
-      throw new ApiError(503, 'CONCORRENCIA', 'Não foi possível obter acesso exclusivo; tente novamente.');
+function transaction(db, fn, { retries = 4 } = {}) {
+  let attempt = 0;
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch { /* já revertido */ }
+      if (isBusy(e) && attempt < retries) {
+        attempt++;
+        sleepSync(10 * attempt); // backoff
+        continue;
+      }
+      if (isBusy(e)) throw new ApiError(503, 'CONCORRENCIA', 'Banco ocupado; tente novamente.');
+      throw e;
     }
-    throw e;
   }
+}
+
+function registrarEvento(db, reservaId, tipo, ator, dados) {
+  db.prepare(
+    'INSERT INTO reserva_eventos (reservaId, tipo, ator, dados) VALUES (?, ?, ?, ?)',
+  ).run(reservaId, tipo, ator ?? null, dados ? JSON.stringify(dados) : null);
+}
+
+export function eventosDaReserva(db, reservaId) {
+  return db.prepare(
+    'SELECT id, reservaId, tipo, ator, dados, criadoEm FROM reserva_eventos WHERE reservaId = ? ORDER BY id',
+  ).all(reservaId).map((r) => ({
+    id: toId(r.id),
+    reservaId: toId(r.reservaId),
+    tipo: r.tipo,
+    ator: r.ator ?? null,
+    dados: r.dados ? JSON.parse(r.dados) : null,
+    criadoEm: r.criadoEm,
+  }));
 }
 
 // --- unidades -------------------------------------------------------------
@@ -190,7 +251,6 @@ export function atualizarSala(db, id, { nome, capacidade, situacao }) {
   });
 }
 
-// Salas disponíveis para o intervalo [de, ate): situação DISPONIVEL e sem reserva ativa sobreposta.
 export function salasDisponiveis(db, { de, ate, capacidadeMinima = 1, unidadeId = null }) {
   const sql = `
     SELECT s.id, s.unidadeId, s.nome, s.capacidade, s.situacao, s.criadoEm, s.atualizadoEm, u.nome AS unidadeNome
@@ -200,9 +260,7 @@ export function salasDisponiveis(db, { de, ate, capacidadeMinima = 1, unidadeId 
       AND (? IS NULL OR s.unidadeId = ?)
       AND NOT EXISTS (
         SELECT 1 FROM reservas r
-        WHERE r.salaId = s.id
-          AND r.situacao <> 'CANCELADA'
-          AND r.inicio < ? AND r.fim > ?
+        WHERE r.salaId = s.id AND r.situacao <> 'CANCELADA' AND r.inicio < ? AND r.fim > ?
       )
     ORDER BY s.id
   `;
@@ -214,10 +272,12 @@ export function salasDisponiveis(db, { de, ate, capacidadeMinima = 1, unidadeId 
 
 export function criarCliente(db, { nome, email, telefone, documento }) {
   try {
+    const token = `wk_${randomBytes(24).toString('hex')}`; // 48 hex; segredo mostrado uma vez
     const info = db.prepare(
-      'INSERT INTO clientes (nome, email, telefone, documento) VALUES (?, ?, ?, ?)',
-    ).run(nome, email ?? null, telefone ?? null, documento ?? null);
-    return buscarCliente(db, Number(info.lastInsertRowid));
+      'INSERT INTO clientes (nome, email, telefone, documento, token) VALUES (?, ?, ?, ?, ?)',
+    ).run(nome, email ?? null, telefone ?? null, documento ?? null, token);
+    const id = Number(info.lastInsertRowid);
+    return { ...buscarCliente(db, id), token }; // token SÓ aqui, na criação
   } catch (e) {
     if (e && typeof e.message === 'string' && e.message.includes('UNIQUE') && e.message.includes('email')) {
       throw new ApiError(409, 'EMAIL_DUPLICADO', `Já existe um cliente com o e-mail "${email}".`, { email });
@@ -226,6 +286,7 @@ export function criarCliente(db, { nome, email, telefone, documento }) {
   }
 }
 
+// NÃO retorna `token`.
 export function buscarCliente(db, id) {
   const row = db.prepare('SELECT id, nome, email, telefone, documento, criadoEm FROM clientes WHERE id = ?').get(id);
   return row ? { ...row, id: toId(row.id) } : null;
@@ -239,14 +300,28 @@ const CONFLITO_SQL = `
   LIMIT 1
 `;
 
-// Criação atômica: tudo dentro de uma única transação BEGIN IMMEDIATE.
-// Recheca cliente, sala, disponibilidade, capacidade e conflito de horário após obter o lock de escrita.
-export function criarReserva(db, { clienteId, salaId, inicio, fim, participantes, chaveIdempotencia }) {
+function payloadHashDe({ clienteId, salaId, inicio, fim, participantes }) {
+  return createHash('sha256')
+    .update(JSON.stringify({ clienteId: Number(clienteId), salaId: Number(salaId), inicio, fim, participantes: Number(participantes) }))
+    .digest('hex');
+}
+
+// Regra de conflito EXPLÍCITA e única (recomendação #4):
+//   reserva BLOQUEIA nova se situacao <> 'CANCELADA' (i.e. AGENDADA ou REALIZADA) E sobrepõe [inicio,fim).
+//   apenas CANCELADA libera o período; contíguos (fim == inicio do outro) são permitidos.
+
+export function criarReserva(db, { clienteId, salaId, inicio, fim, participantes, chaveIdempotencia, ator = null }) {
+  const payloadHash = payloadHashDe({ clienteId, salaId, inicio, fim, participantes });
   return transaction(db, () => {
-    // Idempotência: mesma chave -> devolve a reserva já criada, sem duplicar.
     if (chaveIdempotencia) {
-      const existente = db.prepare(`${RESERVA_SELECT} WHERE r.chaveIdempotencia = ?`).get(chaveIdempotencia);
-      if (existente) return { reserva: mapReserva(existente), replayed: true };
+      const existente = db.prepare(`${RESERVA_SELECT} WHERE r.clienteId = ? AND r.chaveIdempotencia = ?`).get(clienteId, chaveIdempotencia);
+      if (existente) {
+        if (existente.payloadHash && existente.payloadHash !== payloadHash) {
+          throw new ApiError(422, 'IDEMPOTENCY_KEY_REUSE',
+            'A mesma Idempotency-Key foi usada com um payload diferente.', { chaveIdempotencia });
+        }
+        return { reserva: mapReserva(existente), replayed: true };
+      }
     }
 
     const cliente = db.prepare('SELECT id FROM clientes WHERE id = ?').get(clienteId);
@@ -265,9 +340,6 @@ export function criarReserva(db, { clienteId, salaId, inicio, fim, participantes
         { salaId, capacidade: sala.capacidade, participantes });
     }
 
-    // Conflito de horário reverificado DENTRO da transação (após o lock de escrita).
-    // Interseção de intervalos [inicio, fim): conflito se inicio < fimExistente AND fim > inicioExistente.
-    // Reservas CANCELADA não bloqueiam. Encontros contíguos (fim == inicio do outro) são permitidos.
     const conflito = db.prepare(CONFLITO_SQL).get(salaId, fim, inicio);
     if (conflito) {
       throw new ApiError(409, 'CONFLITO_HORARIO',
@@ -276,11 +348,14 @@ export function criarReserva(db, { clienteId, salaId, inicio, fim, participantes
     }
 
     const info = db.prepare(
-      `INSERT INTO reservas (clienteId, salaId, inicio, fim, participantes, situacao, chaveIdempotencia)
-       VALUES (?, ?, ?, ?, ?, 'AGENDADA', ?)`,
-    ).run(clienteId, salaId, inicio, fim, participantes, chaveIdempotencia ?? null);
+      `INSERT INTO reservas (clienteId, salaId, inicio, fim, participantes, situacao, chaveIdempotencia, payloadHash)
+       VALUES (?, ?, ?, ?, ?, 'AGENDADA', ?, ?)`,
+    ).run(clienteId, salaId, inicio, fim, participantes, chaveIdempotencia ?? null, chaveIdempotencia ? payloadHash : null);
 
-    const criada = db.prepare(`${RESERVA_SELECT} WHERE r.id = ?`).get(Number(info.lastInsertRowid));
+    const reservaId = Number(info.lastInsertRowid);
+    registrarEvento(db, reservaId, 'CRIADA', ator, { clienteId, salaId, inicio, fim, participantes });
+
+    const criada = db.prepare(`${RESERVA_SELECT} WHERE r.id = ?`).get(reservaId);
     return { reserva: mapReserva(criada), replayed: false };
   });
 }
@@ -289,8 +364,7 @@ export function buscarReserva(db, id) {
   return mapReserva(db.prepare(`${RESERVA_SELECT} WHERE r.id = ?`).get(id));
 }
 
-// Cancelamento atômico. CANCELADA não bloqueia novos agendamentos. Idempotente para já cancelada.
-export function cancelarReserva(db, id) {
+export function cancelarReserva(db, id, ator = null) {
   return transaction(db, () => {
     const atual = db.prepare(`${RESERVA_SELECT} WHERE r.id = ?`).get(id);
     if (!atual) throw new ApiError(404, 'RESERVA_INEXISTENTE', `Reserva ${id} não existe.`, { reservaId: id });
@@ -299,18 +373,19 @@ export function cancelarReserva(db, id) {
       throw new ApiError(409, 'RESERVA_REALIZADA', 'Reserva já realizada não pode ser cancelada.', { reservaId: id });
     }
     db.prepare(`UPDATE reservas SET situacao = 'CANCELADA', atualizadoEm = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?`).run(id);
+    registrarEvento(db, id, 'CANCELADA', ator, { situacaoAnterior: atual.situacao });
     return { reserva: buscarReserva(db, id), jaCancelada: false };
   });
 }
 
-// Marca como REALIZADA (só a partir de AGENDADA). Não obrigatório pelo enunciado, mas permite o estado REALIZADA.
-export function realizarReserva(db, id) {
+export function realizarReserva(db, id, ator = null) {
   return transaction(db, () => {
     const atual = db.prepare(`${RESERVA_SELECT} WHERE r.id = ?`).get(id);
     if (!atual) throw new ApiError(404, 'RESERVA_INEXISTENTE', `Reserva ${id} não existe.`, { reservaId: id });
     if (atual.situacao === 'CANCELADA') throw new ApiError(409, 'RESERVA_CANCELADA', 'Reserva cancelada não pode ser realizada.', { reservaId: id });
     if (atual.situacao === 'REALIZADA') return { reserva: mapReserva(atual), jaRealizada: true };
     db.prepare(`UPDATE reservas SET situacao = 'REALIZADA', atualizadoEm = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?`).run(id);
+    registrarEvento(db, id, 'REALIZADA', ator, { situacaoAnterior: atual.situacao });
     return { reserva: buscarReserva(db, id), jaRealizada: false };
   });
 }
@@ -332,9 +407,6 @@ export function reservasDaSala(db, salaId, { de, ate, situacao = null }) {
   return rows.map(mapReserva);
 }
 
-// Relatório: para cada sala, quantidade de reservas no período (sobreposição com [de, ate)).
-// `quantidadeReservas`/`realizadas`... breakdown por situação incluído. Reservas CANCELADA contadas
-// apenas em `canceladas`, fora do total `quantidadeReservas`. Salas sem reservas aparecem com zero.
 export function relatorioReservasPorSala(db, { de, ate, unidadeId = null }) {
   const sql = `
     SELECT s.id AS salaId, s.nome AS salaNome, s.unidadeId AS unidadeId, u.nome AS unidadeNome, s.capacidade,

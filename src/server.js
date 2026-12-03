@@ -1,18 +1,49 @@
 // Servidor HTTP nativo (node:http). Sem dependências externas.
 //
 // Exporta `createServer` para testes; quando executado diretamente, escuta em PORT (padrão 3000).
+//
+// Segurança: cabeçalhos de segurança em todas as respostas; CORS opcional via WORKHUB_CORS_ORIGIN;
+// auth opcional via WORKHUB_AUTH_REQUIRED=1 + WORKHUB_ADMIN_TOKEN (ver src/auth.js).
 
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { openDatabase } from './db.js';
 import { createRouter } from './app.js';
 import { ApiError, sendJson } from './http.js';
+import { authConfig } from './auth.js';
 
-export function createServer({ dbPath = process.env.WORKHUB_DB ?? 'workhub.db', db = null } = {}) {
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+};
+
+export function createServer({ dbPath = process.env.WORKHUB_DB ?? 'workhub.db', db = null, cfg = null } = {}) {
   const database = db ?? openDatabase(dbPath);
-  const router = createRouter(database);
+  const authCfg = cfg ?? authConfig(process.env);
+  const router = createRouter(database, { cfg: authCfg });
+  const corsOrigin = process.env.WORKHUB_CORS_ORIGIN ?? null;
 
   const server = http.createServer(async (req, res) => {
+    // Cabeçalhos de segurança + no-store (API de dados) em tudo.
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
+    res.setHeader('Cache-Control', 'no-store');
+    if (corsOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', corsOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    }
+
+    // Preflight CORS
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
       const pathname = url.pathname.replace(/\/+$/, '') || '/';
@@ -53,9 +84,7 @@ export function createServer({ dbPath = process.env.WORKHUB_DB ?? 'workhub.db', 
     server,
     db: database,
     listen(port = 0, host = '0.0.0.0') {
-      return new Promise((resolve) => {
-        server.listen(port, host, () => resolve(server.address()));
-      });
+      return new Promise((resolve) => server.listen(port, host, () => resolve(server.address())));
     },
     close() {
       return new Promise((resolve) => {
@@ -66,7 +95,6 @@ export function createServer({ dbPath = process.env.WORKHUB_DB ?? 'workhub.db', 
   };
 }
 
-// Execução direta: `node src/server.js`
 const invokedDirectly = import.meta.url === pathToFileURL(process.argv[1] ?? '').href;
 if (invokedDirectly) {
   const app = createServer({ dbPath: process.env.WORKHUB_DB ?? 'workhub.db' });
@@ -74,6 +102,7 @@ if (invokedDirectly) {
   app.listen(port, process.env.HOST ?? '0.0.0.0').then((addr) => {
     console.log(`WorkHub API escutando em http://localhost:${addr.port}`);
     console.log(`Banco: ${process.env.WORKHUB_DB ?? 'workhub.db'}`);
-    console.log('Rotas principais: POST /unidades | POST /salas | POST /clientes | POST /reservas | POST /reservas/:id/cancelar | GET /reservas/:id | GET /clientes/:id/reservas | GET /salas/:id/reservas | GET /salas/disponiveis | GET /relatorios/salas/reservas');
+    console.log(`Auth: ${app ? (process.env.WORKHUB_AUTH_REQUIRED === '1' ? 'ATIVA' : 'desativada') : '?'}`);
+    console.log('OpenAPI: GET /openapi.json');
   });
 }
