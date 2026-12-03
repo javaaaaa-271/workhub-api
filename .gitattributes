@@ -1,0 +1,17 @@
+# Normaliza quebra de linha para evitar diferenças Windows/Linux (recomendação: reprodutibilidade).
+* text=auto eol=lf
+
+# Tipos conhecidos
+*.js    text eol=lf
+*.mjs   text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.sql   text eol=lf
+
+# Binários
+*.db    binary
+*.png   binary
+*.jpg   binary
+*.gif   binary

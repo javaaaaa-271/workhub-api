@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: ['24']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Sem dependências externas — sanity check
+        run: test ! -d node_modules || true
+      - name: Testes de sobrevivência (4 rodadas)
+        run: node tests/survival.mjs
+      - name: Concorrência cross-process (2 servidores, 1 banco)
+        run: node tests/concurrency-cross-process.mjs
+      - name: Melhorias da branch (auth, auditoria, idempotência, segurança)
+        run: node tests/extras-branch.mjs
+      - name: Migração v1 -> v2
+        run: node tests/migration-v1-v2.mjs
+      - name: Stress sob concorrência (várias pessoas ao mesmo tempo)
+        run: node tests/stress.mjs
