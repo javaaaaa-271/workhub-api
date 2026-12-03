@@ -1,0 +1,7 @@
+node_modules/
+workhub.db
+workhub.db-wal
+workhub.db-shm
+*.db
+*.db-wal
+*.db-shm

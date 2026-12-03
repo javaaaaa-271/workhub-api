@@ -1,0 +1,14 @@
+{
+  "name": "workhub-api",
+  "version": "1.0.0",
+  "description": "API de reservas de salas de reunião da WorkHub (unidades, salas, clientes, reservas) com consistência transacional.",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": { "node": ">=22.5.0" },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node tests/survival.mjs"
+  },
+  "dependencies": {},
+  "license": "UNLICENSED"
+}
