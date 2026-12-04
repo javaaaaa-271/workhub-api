@@ -176,6 +176,8 @@ Esta branch parte da `main` intacta e **adiciona** melhorias recomendadas. `main
 | **Graceful shutdown** | `src/server.js` | `SIGTERM`/`SIGINT` drenam conexões e fecham o banco. |
 | **Readiness + liveness** | `/ready`, `/saude` | `/ready` faz `SELECT 1` no banco; `/saude` liveness. |
 | **Correlação + logging estruturado** | `src/server.js` | `X-Request-Id` (eco/gerado, incluído nos erros); `WORKHUB_LOG=1` loga JSON por request. |
+| **Anti-DDoS robusto** | `src/rateLimit.js` + `src/server.js` | `RateLimiter` janela fixa **com tempo de reset** por IP em **todas** as rotas (não só escrita): `429` + `Retry-After` + `X-RateLimit-Limit/Remaining/Reset`; `WORKHUB_RATE_LIMIT_PER_MINUTE`, `WORKHUB_RATE_LIMIT_WINDOW_MS`. |
+| **Anti-brute-force ("não conseguir entrar / tentar várias vezes")** | `AuthFailureLimiter` | conta **falhas de autenticação** por IP; após `WORKHUB_AUTH_MAX_FAILURES` (10) **bloqueia `WORKHUB_AUTH_LOCKOUT_MS`** (15 min) com `429 AUTH_LOCKOUT` + `Retry-After`; **reset no tempo** e reset ao autenticar com sucesso. Só conta quando credencial é apresentada e inválida. |
 
 ### Schema v2 (atenção)
 
@@ -188,6 +190,7 @@ node tests/survival.mjs                  # 4 rodadas, 384/384
 node tests/concurrency-cross-process.mjs # 2 processos, 1 banco
 node tests/extras-branch.mjs             # auth, auditoria, idempotência, segurança, OpenAPI
 node tests/migration-v1-v2.mjs           # migração v1 -> v2
+node tests/stress-complete.mjs           # TODOS os tipos de stress + anti-DDoS + tempo de reset
 ```
 
 ### Autenticação (opt-in)

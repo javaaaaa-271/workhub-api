@@ -16,6 +16,7 @@ import { openDatabase } from './db.js';
 import { createRouter } from './app.js';
 import { ApiError, sendJson } from './http.js';
 import { authConfig } from './auth.js';
+import { RateLimiter, AuthFailureLimiter } from './rateLimit.js';
 
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -25,21 +26,7 @@ const SECURITY_HEADERS = {
   'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
 };
 
-const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-
-function makeRateLimiter(limitPerMinute) {
-  const hits = new Map();
-  return function allow(key) {
-    const now = Date.now();
-    const win = now - 60_000;
-    let arr = hits.get(key);
-    if (!arr) { arr = []; hits.set(key, arr); }
-    while (arr.length && arr[0] <= win) arr.shift();
-    if (arr.length >= limitPerMinute) return false;
-    arr.push(now);
-    return true;
-  };
-}
+// (rate limiting agora em src/rateLimit.js — anti-DDoS / anti-brute-force)
 
 export function createServer({ dbPath = process.env.WORKHUB_DB ?? 'workhub.db', db = null, cfg = null } = {}) {
   const database = db ?? openDatabase(dbPath);
@@ -47,7 +34,13 @@ export function createServer({ dbPath = process.env.WORKHUB_DB ?? 'workhub.db', 
   const router = createRouter(database, { cfg: authCfg });
   const corsOrigin = process.env.WORKHUB_CORS_ORIGIN ?? null;
   const rateLimitPerMinute = Number(process.env.WORKHUB_RATE_LIMIT_PER_MINUTE ?? 0);
-  const rateLimited = rateLimitPerMinute > 0 ? makeRateLimiter(rateLimitPerMinute) : null;
+  const rateWindowMs = Number(process.env.WORKHUB_RATE_LIMIT_WINDOW_MS ?? 60_000);
+  // anti-DDoS: rate limit por IP em TODAS as rotas (padrão off p/ compatibilidade; ligue em produção)
+  const rateLimited = rateLimitPerMinute > 0 ? new RateLimiter({ limit: rateLimitPerMinute, windowMs: rateWindowMs }) : null;
+  // anti-brute-force ("não conseguir entrar / tentar várias vezes"): bloqueio temporário por IP + tempo de reset
+  const authMaxFailures = Number(process.env.WORKHUB_AUTH_MAX_FAILURES ?? 10);
+  const authLockoutMs = Number(process.env.WORKHUB_AUTH_LOCKOUT_MS ?? 15 * 60_000);
+  const authFail = new AuthFailureLimiter({ threshold: authMaxFailures, lockoutMs: authLockoutMs });
   const verboseLog = process.env.WORKHUB_LOG === '1';
 
   // readiness extra (liveness = /saude na app)
@@ -80,14 +73,36 @@ export function createServer({ dbPath = process.env.WORKHUB_DB ?? 'workhub.db', 
 
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
-    // rate limiting por IP em rotas de escrita
-    if (rateLimited && WRITE_METHODS.has(req.method ?? '')) {
-      const ip = req.socket.remoteAddress ?? 'unknown';
-      if (!rateLimited(ip)) {
-        res.setHeader('Retry-After', '60');
-        sendJson(res, 429, { erro: { codigo: 'RATE_LIMIT', mensagem: 'Muitas requisições; tente novamente em 1 minuto.', requestId } });
+    const ip = req.socket.remoteAddress ?? 'unknown';
+
+    // anti-brute-force: se o IP está em lockout por excesso de falhas de auth, barra (com tempo de reset)
+    if (authCfg.required && authFail.isLocked(ip)) {
+      const info = authFail.lockoutInfo(ip);
+      res.setHeader('Retry-After', String(info.retryAfterSeconds));
+      sendJson(res, 429, { erro: { codigo: 'AUTH_LOCKOUT', mensagem: 'Muitas tentativas de acesso. Bloqueado temporariamente.', retryAfterSeconds: info.retryAfterSeconds, requestId } });
+      return;
+    }
+
+    // anti-DDoS: rate limit por IP em TODAS as rotas (não só escrita), com tempo de reset
+    if (rateLimited) {
+      const v = rateLimited.check(ip);
+      res.setHeader('X-RateLimit-Limit', String(v.limit));
+      res.setHeader('X-RateLimit-Remaining', String(v.remaining));
+      res.setHeader('X-RateLimit-Reset', String(Math.ceil(v.resetAt / 1000)));
+      if (!v.allowed) {
+        res.setHeader('Retry-After', String(v.retryAfterSeconds));
+        sendJson(res, 429, { erro: { codigo: 'RATE_LIMIT', mensagem: 'Muitas requisições. Tente novamente após o reset.', retryAfterSeconds: v.retryAfterSeconds, resetAt: v.resetAt, requestId } });
         return;
       }
+    }
+
+    // contabiliza falhas de autenticação (credencial apresentada mas inválida) para anti-brute-force
+    const hadCred = typeof req.headers.authorization === 'string' && req.headers.authorization.trim() !== '';
+    if (authCfg.required && hadCred) {
+      res.on('finish', () => {
+        if (res.statusCode === 401) authFail.recordFailure(ip);
+        else if (res.statusCode < 400) authFail.recordSuccess(ip);
+      });
     }
 
     try {
@@ -135,7 +150,7 @@ if (invokedDirectly) {
     console.log(`WorkHub API escutando em http://localhost:${addr.port}`);
     console.log(`Banco: ${process.env.WORKHUB_DB ?? 'workhub.db'}`);
     console.log(`Auth: ${process.env.WORKHUB_AUTH_REQUIRED === '1' ? 'ATIVA' : 'desativada'}`);
-    console.log(`Rate limit escrita: ${Number(process.env.WORKHUB_RATE_LIMIT_PER_MINUTE ?? 0) || 'off'}`);
+    console.log(`Rate limit (anti-DDoS): ${Number(process.env.WORKHUB_RATE_LIMIT_PER_MINUTE ?? 0) || 'off'}/min; auth lockout ${Number(process.env.WORKHUB_AUTH_MAX_FAILURES ?? 10)} falhas`);
     console.log('Liveness: GET /saude | Readiness: GET /ready | OpenAPI: GET /openapi.json');
   });
 

@@ -27,3 +27,5 @@ jobs:
         run: node tests/migration-v1-v2.mjs
       - name: Stress sob concorrência (várias pessoas ao mesmo tempo)
         run: node tests/stress.mjs
+      - name: Stress completo + anti-DDoS
+        run: node tests/stress-complete.mjs
